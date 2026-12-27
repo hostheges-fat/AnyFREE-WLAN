@@ -87,6 +87,109 @@ object DnsPacket {
         return out
     }
 
+    /** 拼一个标准 DNS 查询，供选路向多家 DNS 问候选 IP。 */
+    fun buildQuery(host: String, qtype: Int, id: Int): ByteArray {
+        val labels = host.trim().trimEnd('.').split('.').filter { it.isNotEmpty() }
+        var size = 12 + 1 + 4
+        for (label in labels) size += 1 + label.length
+        val out = ByteArray(size)
+        out[0] = (id shr 8).toByte()
+        out[1] = id.toByte()
+        out[2] = 0x01 // RD=1
+        out[5] = 1 // QDCOUNT=1
+        var pos = 12
+        for (label in labels) {
+            out[pos++] = label.length.toByte()
+            for (ch in label) out[pos++] = ch.code.toByte()
+        }
+        out[pos++] = 0
+        out[pos++] = (qtype shr 8).toByte()
+        out[pos++] = qtype.toByte()
+        out[pos++] = 0
+        out[pos] = 1 // QCLASS=IN
+        return out
+    }
+
+    /**
+     * 读应答里的 A / AAAA 地址，抓包展示和选路候选共用。
+     * 处理域名压缩指针；解析不动就返回已读到的部分，不抛异常。
+     */
+    fun parseAnswers(dns: ByteArray): List<String> {
+        if (dns.size < 12) return emptyList()
+        val qdCount = u16(dns, 4)
+        val anCount = u16(dns, 6)
+        var pos = 12
+        repeat(qdCount) {
+            pos = skipName(dns, pos) ?: return emptyList()
+            if (pos + 4 > dns.size) return emptyList()
+            pos += 4
+        }
+        val addresses = mutableListOf<String>()
+        repeat(anCount) {
+            pos = skipName(dns, pos) ?: return addresses
+            if (pos + 10 > dns.size) return addresses
+            val type = u16(dns, pos)
+            val rdLength = u16(dns, pos + 8)
+            val rdata = pos + 10
+            if (rdata + rdLength > dns.size) return addresses
+            when {
+                type == 1 && rdLength == 4 -> addresses.add(
+                    (0..3).joinToString(".") { (dns[rdata + it].toInt() and 0xFF).toString() }
+                )
+                type == 28 && rdLength == 16 -> addresses.add(
+                    (0 until 8).joinToString(":") { i ->
+                        u16(dns, rdata + i * 2).toString(16)
+                    }
+                )
+            }
+            pos = rdata + rdLength
+        }
+        return addresses
+    }
+
+    /** 跳过一个域名（标签序列或压缩指针），返回其后偏移，越界返回 null。 */
+    private fun skipName(dns: ByteArray, start: Int): Int? {
+        var pos = start
+        while (pos < dns.size) {
+            val len = dns[pos].toInt() and 0xFF
+            when {
+                len == 0 -> return pos + 1
+                len and 0xC0 == 0xC0 -> return if (pos + 2 <= dns.size) pos + 2 else null
+                else -> pos += 1 + len
+            }
+        }
+        return null
+    }
+
+    /**
+     * 用优选 IP 直接应答 A 查询，TTL 60 秒。
+     * 只给选路缓存命中的直连域名用；IP 不合法返回 null，调用方回退转发。
+     */
+    fun aRecordResponse(queryDns: ByteArray, ip: String, ttlSeconds: Int = 60): ByteArray? {
+        val octets = ip.split('.').map { it.toIntOrNull() ?: return null }
+        if (octets.size != 4 || octets.any { it !in 0..255 }) return null
+        val questionEnd = questionEndOffset(queryDns)
+        if (questionEnd >= queryDns.size && queryDns.size < 12) return null
+        val out = ByteArray(questionEnd + 16)
+        System.arraycopy(queryDns, 0, out, 0, questionEnd)
+        out[2] = 0x81.toByte()
+        out[3] = 0x80.toByte() // QR=1 RD=1 RA=1 RCODE=0
+        out[6] = 0; out[7] = 1 // ANCOUNT=1
+        out[8] = 0; out[9] = 0 // NSCOUNT
+        out[10] = 0; out[11] = 0 // ARCOUNT
+        var pos = questionEnd
+        out[pos++] = 0xC0.toByte(); out[pos++] = 0x0C // 指向问题段域名
+        out[pos++] = 0; out[pos++] = 1 // TYPE=A
+        out[pos++] = 0; out[pos++] = 1 // CLASS=IN
+        out[pos++] = (ttlSeconds shr 24).toByte()
+        out[pos++] = (ttlSeconds shr 16).toByte()
+        out[pos++] = (ttlSeconds shr 8).toByte()
+        out[pos++] = ttlSeconds.toByte()
+        out[pos++] = 0; out[pos++] = 4 // RDLENGTH
+        for (octet in octets) out[pos++] = octet.toByte()
+        return out
+    }
+
     private fun questionEndOffset(dns: ByteArray): Int {
         var pos = 12
         while (pos < dns.size) {

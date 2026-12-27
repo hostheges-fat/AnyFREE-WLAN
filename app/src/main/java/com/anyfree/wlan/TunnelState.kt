@@ -13,8 +13,10 @@ data class CaptureEntry(
     val timeMs: Long,
     val host: String,
     val qtype: String,
-    val action: String, // 放行 / 已拦截 / 直连 / 失败
-    val upstream: String
+    val action: String, // 放行 / 已拦截 / 直连 / 优选 / 失败
+    val upstream: String,
+    val latencyMs: Int = -1, // -1 表示没测（本地拦截）
+    val answers: List<String> = emptyList()
 ) {
     val timeText: String
         get() = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date(timeMs))
@@ -53,10 +55,16 @@ object TunnelState {
         lastError = error
     }
 
-    fun addEntry(entry: CaptureEntry) {
+    /**
+     * 计数始终记，列表只在开启抓包时记。
+     * 之前计数绑在抓包开关上，关抓包时拦截数不动，是 bug。
+     */
+    fun addEntry(entry: CaptureEntry, keepInList: Boolean = true) {
         _queryCount.value += 1
         if (entry.action == "已拦截") _blockedCount.value += 1
-        _entries.value = (listOf(entry) + _entries.value).take(500)
+        if (keepInList) {
+            _entries.value = (listOf(entry) + _entries.value).take(500)
+        }
     }
 
     fun clearEntries() {
@@ -103,6 +111,36 @@ object EnginePrefs {
     fun setModeIsVpn(context: Context, isVpn: Boolean) {
         prefs(context).edit().putBoolean("mode_vpn", isVpn).apply()
     }
+
+    /**
+     * 上次开着的引擎，保活用：开机或重开 app 时照着恢复。
+     * 只在真开起来后记，手动关闭、被其他 VPN 顶掉、开启失败时清。
+     */
+    fun lastEngine(context: Context): LastEngine =
+        LastEngine.from(prefs(context).getString("last_engine", null))
+
+    fun setLastEngine(context: Context, engine: LastEngine) {
+        prefs(context).edit().putString("last_engine", engine.name).apply()
+    }
+
+    /**
+     * 只清自己那条记录。两个引擎互斥切换时，旧引擎的关闭是异步的，
+     * 无条件清会把新引擎刚记下的恢复记录误删。
+     */
+    fun clearLastEngineIf(context: Context, engine: LastEngine) {
+        if (lastEngine(context) == engine) {
+            prefs(context).edit().remove("last_engine").apply()
+        }
+    }
+}
+
+enum class LastEngine {
+    NONE, LOCAL, WIREGUARD, SINGBOX;
+
+    companion object {
+        fun from(value: String?): LastEngine =
+            entries.firstOrNull { it.name == value } ?: NONE
+    }
 }
 
 /**
@@ -111,9 +149,9 @@ object EnginePrefs {
  */
 object DirectRules {
     private val suffixes = listOf(
-        "github.com", "githubusercontent.com", "githubassets.com",
+        "github.com", "githubusercontent.com", "githubassets.com", "github.io",
         "steampowered.com", "steamcommunity.com", "steamstatic.com",
-        "steamcontent.com", "steamchina.com",
+        "steamcontent.com", "steamchina.com", "steamusercontent.com",
         "microsoft.com", "windowsupdate.com",
         "apple.com", "icloud.com"
     )

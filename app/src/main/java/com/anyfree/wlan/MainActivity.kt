@@ -5,8 +5,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -20,9 +25,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.Router
-import androidx.compose.material.icons.filled.ShowChart
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -53,6 +58,8 @@ import com.anyfree.wlan.ui.RouterScreen
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 进程被杀后重开：上次开着的通道自动恢复（已授权才恢复，不弹框）
+        EngineRestore.restoreIfNeeded(this)
         enableEdgeToEdge()
         setContent {
             AnyFreeTheme { App() }
@@ -64,15 +71,15 @@ private data class Tab(val label: String, val icon: ImageVector)
 
 private val tabs = listOf(
     Tab("首页", Icons.Filled.Home),
-    Tab("连接", Icons.Filled.Link),
-    Tab("抓包", Icons.Filled.ShowChart),
-    Tab("路由器", Icons.Filled.Router)
+    Tab("连接", Icons.Filled.Lock),
+    Tab("抓包", Icons.Filled.List),
+    Tab("路由器", Icons.Filled.Settings)
 )
 
 @Composable
 private fun App() {
     val context = LocalContext.current
-    var selected by remember { mutableIntStateOf(0) }
+    var selected by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(0) }
     var mode by remember {
         mutableStateOf(
             if (EnginePrefs.modeIsVpn(context)) ConnectMode.VPN else ConnectMode.DIRECT
@@ -127,10 +134,20 @@ private fun FloatingTabBar(selected: Int, onSelect: (Int) -> Unit, modifier: Mod
         Row(Modifier.padding(6.dp)) {
             tabs.forEachIndexed { index, tab ->
                 val isSelected = index == selected
+                val pillColor by animateColorAsState(
+                    targetValue = if (isSelected) Ink else Color.Transparent,
+                    animationSpec = spring(stiffness = 380f),
+                    label = "tabPill"
+                )
+                val iconTint by animateColorAsState(
+                    targetValue = if (isSelected) Color.White else Muted,
+                    animationSpec = spring(stiffness = 380f),
+                    label = "tabIcon"
+                )
                 Surface(
                     onClick = { onSelect(index) },
                     shape = RoundedCornerShape(999.dp),
-                    color = if (isSelected) Ink else Color.Transparent
+                    color = pillColor
                 ) {
                     Row(
                         Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -139,15 +156,20 @@ private fun FloatingTabBar(selected: Int, onSelect: (Int) -> Unit, modifier: Mod
                         Icon(
                             tab.icon,
                             contentDescription = tab.label,
-                            tint = if (isSelected) Color.White else Muted,
+                            tint = iconTint,
                             modifier = Modifier.size(20.dp)
                         )
-                        if (isSelected) {
+                        AnimatedVisibility(
+                            visible = isSelected,
+                            enter = expandHorizontally(spring(stiffness = 380f)) + fadeIn(),
+                            exit = shrinkHorizontally(spring(stiffness = 380f)) + fadeOut()
+                        ) {
                             Text(
                                 " ${tab.label}",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = Color.White
+                                color = Color.White,
+                                maxLines = 1
                             )
                         }
                     }

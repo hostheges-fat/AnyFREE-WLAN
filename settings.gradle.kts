@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "AnyFREE-WLAN"
-include(":app")
+include(":app", ":core")

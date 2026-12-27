@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -47,25 +48,33 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.anyfree.wlan.AdBlock
+import com.anyfree.wlan.HttpsFilter
+import com.anyfree.wlan.MitmProxy
 import com.anyfree.wlan.EnginePrefs
 import com.anyfree.wlan.EngineStatus
 import com.anyfree.wlan.LocalVpnService
 import com.anyfree.wlan.RouterProbe
 import com.anyfree.wlan.TunnelState
+import com.anyfree.wlan.WattRoute
 import com.anyfree.wlan.ZteRouter
 import com.anyfree.wlan.ApInfo
 import com.anyfree.wlan.ChannelAdvice
 import com.anyfree.wlan.ParseResult
 import com.anyfree.wlan.VpnConfig
 import com.anyfree.wlan.VpnConfigStore
+import com.anyfree.wlan.VpnProtocol
+import com.anyfree.wlan.SingBoxEngine
+import com.anyfree.wlan.WireGuardEngine
 import com.anyfree.wlan.readWifiState
 import com.anyfree.wlan.recommendChannel
 import com.anyfree.wlan.scanWifi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -88,7 +97,7 @@ private fun Page(title: String, content: @Composable () -> Unit) {
 private fun RowItem(title: String, value: String, onClick: (() -> Unit)? = null) {
     Surface(
         onClick = { onClick?.invoke() },
-        enabled = onClick != null,
+        enabled = true, // enabled=false 会把纯展示行文字变灰，像坏了
         color = Color.Transparent,
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -129,10 +138,26 @@ fun ConnectScreen(mode: ConnectMode, onModeChange: (ConnectMode) -> Unit) {
     var configs by remember { mutableStateOf<List<VpnConfig>>(emptyList()) }
     var selectedFile by remember { mutableStateOf<String?>(null) }
     var ruleCount by remember { mutableIntStateOf(-1) }
+    val wgStatus by WireGuardEngine.status.collectAsState()
+    val wgName by WireGuardEngine.runningName.collectAsState()
+    val sbStatus by SingBoxEngine.status.collectAsState()
+    val sbName by SingBoxEngine.runningName.collectAsState()
+    var wgTraffic by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    val routeResults by WattRoute.results.collectAsState()
+    val routeProbing by WattRoute.probing.collectAsState()
 
     fun refresh() {
         configs = VpnConfigStore.list(context)
         selectedFile = VpnConfigStore.selected(context)
+    }
+
+    LaunchedEffect(wgStatus) {
+        while (wgStatus == EngineStatus.RUNNING) {
+            wgTraffic = withContext(Dispatchers.IO) { WireGuardEngine.trafficBytes(context) }
+            delay(2000)
+        }
+        wgTraffic = null
     }
 
     LaunchedEffect(Unit) {
@@ -167,16 +192,16 @@ fun ConnectScreen(mode: ConnectMode, onModeChange: (ConnectMode) -> Unit) {
 
     Page("连接") {
         Group {
-            RowItem("直连优化", if (mode == ConnectMode.DIRECT) "已开启" else "未开启") {
+            RowItem("直连优化", if (mode == ConnectMode.DIRECT) "已选" else "") {
                 onModeChange(ConnectMode.DIRECT)
                 EnginePrefs.setModeIsVpn(context, false)
                 notice = "已切到直连"
             }
             HorizontalDivider(color = Color(0xFFF0F0F2))
-            RowItem("VPN", if (mode == ConnectMode.VPN) "已开启" else "未开启") {
+            RowItem("三合一", if (mode == ConnectMode.VPN) "已选" else "") {
                 onModeChange(ConnectMode.VPN)
                 EnginePrefs.setModeIsVpn(context, true)
-                notice = "已切到 VPN"
+                notice = "已切到三合一"
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -194,8 +219,31 @@ fun ConnectScreen(mode: ConnectMode, onModeChange: (ConnectMode) -> Unit) {
                         selectedFile = config.fileName
                         onModeChange(ConnectMode.VPN)
                         EnginePrefs.setModeIsVpn(context, true)
-                        notice = "${config.name} · ${config.endpoint}"
+                        notice = when {
+                            sbStatus == EngineStatus.RUNNING &&
+                                config.protocol == VpnProtocol.WIREGUARD -> {
+                                SingBoxEngine.start(context, config)
+                                "正在切到 ${config.name}"
+                            }
+                            config.protocol == VpnProtocol.OPENVPN ->
+                                "已选 ${config.name}，但 OpenVPN 内核还没接，连不了"
+                            else -> "已选 ${config.name}"
+                        }
                     }
+                }
+            }
+            if (selectedFile != null) {
+                HorizontalDivider(color = Color(0xFFF0F0F2))
+                RowItem(if (confirmDelete) "再点一次确认删除" else "删除已选配置", "") {
+                    if (!confirmDelete) { confirmDelete = true; notice = "删了要重新导入"; return@RowItem }
+                    confirmDelete = false
+                    if (sbStatus == EngineStatus.RUNNING || wgStatus == EngineStatus.RUNNING) {
+                        SingBoxEngine.stop(context); WireGuardEngine.stop(context)
+                    }
+                    VpnConfigStore.delete(context, selectedFile!!)
+                    VpnConfigStore.select(context, null)
+                    notice = "已删除"
+                    refresh()
                 }
             }
             HorizontalDivider(color = Color(0xFFF0F0F2))
@@ -209,9 +257,8 @@ fun ConnectScreen(mode: ConnectMode, onModeChange: (ConnectMode) -> Unit) {
                     Intent.ACTION_VIEW,
                     Uri.parse("https://account.protonvpn.com/downloads#wireguard-configuration")
                 )
-                runCatching { context.startActivity(intent) }
-                    .onFailure { notice = "打不开浏览器" }
-                notice = "登录后选 WireGuard 配置下载，下完回来导入"
+                notice = runCatching { context.startActivity(intent) }
+                    .fold({ "登录后选 WireGuard 配置下载，下完回来导入" }, { "打不开浏览器" })
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -229,6 +276,8 @@ fun ConnectScreen(mode: ConnectMode, onModeChange: (ConnectMode) -> Unit) {
                             !adBlock -> "已关闭"
                             ruleCount < 0 -> "规则加载中"
                             blockedCount > 0 -> "已拦截 $blockedCount 条"
+                            engineStatus != EngineStatus.RUNNING && sbStatus != EngineStatus.RUNNING ->
+                                "规则 $ruleCount 条 · 开通道后生效"
                             else -> "规则 $ruleCount 条"
                         },
                         fontSize = 13.sp, color = Muted
@@ -239,43 +288,126 @@ fun ConnectScreen(mode: ConnectMode, onModeChange: (ConnectMode) -> Unit) {
                     onCheckedChange = {
                         adBlock = it
                         EnginePrefs.setAdBlockEnabled(context, it)
+                        SingBoxEngine.reloadIfRunning(context)
                     },
                     colors = SwitchDefaults.colors(checkedTrackColor = Ink)
                 )
             }
         }
         Spacer(Modifier.height(16.dp))
-        EngineButton(engineStatus) { notice = it }
-        if (mode == ConnectMode.VPN) {
-            Notice("VPN 内核还没接，现在只用配置的 DNS，流量不加密。")
+        HttpsFilterGroup { notice = it }
+        Spacer(Modifier.height(16.dp))
+        Group {
+            RowItem(
+                "直连选路测速",
+                when {
+                    routeProbing -> "测速中"
+                    routeResults.isEmpty() -> "未测"
+                    else -> "已优选 ${routeResults.size} 个"
+                }
+            ) {
+                if (!routeProbing) {
+                    notice = "正在给 GitHub、Steam 选最快的 IP"
+                    WattRoute.probeAllAsync()
+                }
+            }
+            routeResults.forEach { result ->
+                HorizontalDivider(color = Color(0xFFF0F0F2))
+                RowItem(result.host, "${result.ip} · ${result.latencyMs}ms")
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        EngineButton(mode, configs.firstOrNull { it.fileName == selectedFile }) { notice = it }
+        if (sbStatus == EngineStatus.RUNNING) {
+            Notice("三合一运行中：$sbName。内地直连，国际走 VPN，广告全拦。")
+        } else if (wgStatus == EngineStatus.RUNNING) {
+            val traffic = wgTraffic?.let {
+                " · ↓${formatBytes(it.first)} ↑${formatBytes(it.second)}"
+            }.orEmpty()
+            Notice("VPN 已连上：$wgName$traffic。拦截和抓包暂停，关 VPN 后恢复。")
+        } else if (mode == ConnectMode.VPN) {
+            val selected = configs.firstOrNull { it.fileName == selectedFile }
+            Notice(
+                when {
+                    selected == null -> "先导入或选一份配置"
+                    selected.protocol == VpnProtocol.OPENVPN ->
+                        "OpenVPN 内核还没接，这份暂时连不了。WireGuard 配置可以直接连。"
+                    else -> "一个开关：内地直连，国际走 VPN，广告全拦。"
+                }
+            )
         }
         Notice(notice)
     }
 }
 
-/** 开关本地通道。第一次开会弹系统授权，同意后才启动。 */
+/**
+ * 开关通道。安卓只能开一个 VPN：
+ * 直连模式开本地通道（拦截/直连/抓包），VPN 模式开 WireGuard 真内核，
+ * 开一个自动关另一个。第一次开会弹系统授权。
+ */
 @Composable
-private fun EngineButton(status: EngineStatus, onNotice: (String) -> Unit) {
+private fun EngineButton(
+    mode: ConnectMode,
+    selectedConfig: VpnConfig?,
+    startLabel: String = "开启拦截和直连",
+    onNotice: (String) -> Unit
+) {
     val context = LocalContext.current
+    val localStatus by TunnelState.status.collectAsState()
+    val wgStatus by WireGuardEngine.status.collectAsState()
+    val sbStatus by SingBoxEngine.status.collectAsState()
+    var pendingWg by remember { mutableStateOf(false) }
     val prepareLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == android.app.Activity.RESULT_OK) {
-            LocalVpnService.start(context)
+            if (pendingWg && selectedConfig != null) {
+                SingBoxEngine.start(context, selectedConfig)
+            } else {
+                LocalVpnService.start(context)
+            }
         } else {
             onNotice("没授权，通道开不了")
         }
+        pendingWg = false
     }
-    val running = status == EngineStatus.RUNNING || status == EngineStatus.STARTING
+    val wgRunning = wgStatus == EngineStatus.RUNNING || wgStatus == EngineStatus.STARTING
+    val sbRunning = sbStatus == EngineStatus.RUNNING || sbStatus == EngineStatus.STARTING
+    val localRunning = localStatus == EngineStatus.RUNNING ||
+        localStatus == EngineStatus.STARTING
     Button(
         onClick = {
-            if (running) {
-                LocalVpnService.stop(context)
-                onNotice("已关闭")
-            } else {
-                val prepare = VpnService.prepare(context)
-                if (prepare == null) LocalVpnService.start(context)
-                else prepareLauncher.launch(prepare)
+            when {
+                sbRunning -> {
+                    SingBoxEngine.stop(context)
+                    onNotice("三合一已关闭")
+                }
+                wgRunning -> {
+                    WireGuardEngine.stop(context)
+                    onNotice("VPN 已关闭")
+                }
+                localRunning -> {
+                    LocalVpnService.stop(context)
+                    onNotice("已关闭")
+                }
+                mode == ConnectMode.VPN -> when {
+                    selectedConfig == null -> onNotice("先导入或选一份配置")
+                    selectedConfig.protocol == VpnProtocol.OPENVPN ->
+                        onNotice("OpenVPN 内核还没接，换 WireGuard 配置")
+                    else -> {
+                        pendingWg = true
+                        val prepare = VpnService.prepare(context)
+                        if (prepare == null) {
+                            SingBoxEngine.start(context, selectedConfig)
+                            pendingWg = false
+                        } else { onNotice("系统会弹授权，点允许"); prepareLauncher.launch(prepare) }
+                    }
+                }
+                else -> {
+                    val prepare = VpnService.prepare(context)
+                    if (prepare == null) LocalVpnService.start(context)
+                    else { onNotice("系统会弹授权，点允许"); prepareLauncher.launch(prepare) }
+                }
             }
         },
         shape = RoundedCornerShape(999.dp),
@@ -285,18 +417,36 @@ private fun EngineButton(status: EngineStatus, onNotice: (String) -> Unit) {
             .height(52.dp)
     ) {
         Text(
-            when (status) {
-                EngineStatus.RUNNING -> "关闭通道"
-                EngineStatus.STARTING -> "开启中…"
-                EngineStatus.FAILED -> "重新开启"
-                EngineStatus.STOPPED -> "开启拦截和直连"
+            when {
+                sbStatus == EngineStatus.RUNNING -> "关闭三合一"
+                sbStatus == EngineStatus.STARTING -> "三合一开启中…"
+                wgStatus == EngineStatus.RUNNING -> "关闭 VPN"
+                wgStatus == EngineStatus.STARTING -> "VPN 连接中…"
+                localStatus == EngineStatus.RUNNING -> "关闭通道"
+                localStatus == EngineStatus.STARTING -> "开启中…"
+                mode == ConnectMode.VPN -> "开启三合一"
+                localStatus == EngineStatus.FAILED -> "重新开启"
+                else -> startLabel
             },
             fontSize = 16.sp, fontWeight = FontWeight.SemiBold
         )
     }
-    if (status == EngineStatus.FAILED && TunnelState.lastError.isNotEmpty()) {
+    if (sbStatus == EngineStatus.FAILED && SingBoxEngine.lastError.isNotEmpty()) {
+        Notice(SingBoxEngine.lastError)
+    }
+    if (wgStatus == EngineStatus.FAILED && WireGuardEngine.lastError.isNotEmpty()) {
+        Notice(WireGuardEngine.lastError)
+    }
+    if (localStatus == EngineStatus.FAILED && TunnelState.lastError.isNotEmpty()) {
         Notice(TunnelState.lastError)
     }
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1_000_000_000 -> "%.1fGB".format(bytes / 1e9)
+    bytes >= 1_000_000 -> "%.1fMB".format(bytes / 1e6)
+    bytes >= 1_000 -> "%.1fKB".format(bytes / 1e3)
+    else -> "${bytes}B"
 }
 
 private fun queryDisplayName(context: Context, uri: Uri): String? =
@@ -307,6 +457,46 @@ private fun queryDisplayName(context: Context, uri: Uri): String? =
         }
     }.getOrNull()
 
+
+@Composable
+private fun HttpsFilterGroup(onNotice: (String) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val proxyRunning by MitmProxy.running.collectAsState()
+    val proxyBlocked by MitmProxy.blockedCount.collectAsState()
+    val proxyEvent by MitmProxy.lastEvent.collectAsState()
+    var caState by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        caState = withContext(Dispatchers.IO) {
+            when {
+                HttpsFilter.caInstalled() -> "证书已装"
+                HttpsFilter.caExists(context) -> "证书已生成，没装"
+                else -> "没生成"
+            }
+        }
+    }
+    Group {
+        RowItem("HTTPS 过滤", caState) {
+            scope.launch {
+                val intent = withContext(Dispatchers.IO) { HttpsFilter.installIntent(context) }
+                runCatching { context.startActivity(intent) }
+                    .onFailure { onNotice("证书安装打不开") }
+                if (caState != "证书已装") caState = "证书已生成，没装"
+                onNotice("装好证书后，浏览器和未固定的 App 才能过滤")
+            }
+        }
+        HorizontalDivider(color = Color(0xFFF0F0F2))
+        RowItem(
+            if (proxyRunning) "关闭过滤代理" else "开启过滤代理",
+            if (proxyBlocked > 0) "已拦截 $proxyBlocked 条" else "127.0.0.1:${MitmProxy.PORT}"
+        ) {
+            if (proxyRunning) MitmProxy.stop() else MitmProxy.start(context)
+        }
+        if (proxyEvent.isNotEmpty()) Notice(proxyEvent)
+        Notice("淘宝、支付宝、微信证书固定，解密拦不了，只走域名拦截。HTTPS 过滤对浏览器有效。")
+    }
+}
+
 @Composable
 fun CaptureScreen() {
     val context = LocalContext.current
@@ -315,11 +505,26 @@ fun CaptureScreen() {
     val queryCount by TunnelState.queryCount.collectAsState()
     val blockedCount by TunnelState.blockedCount.collectAsState()
     var notice by remember { mutableStateOf("") }
+    var keyword by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf("全部") }
     val running = status == EngineStatus.RUNNING || status == EngineStatus.STARTING
+    val wgStatus by WireGuardEngine.status.collectAsState()
+    val sbStatus by SingBoxEngine.status.collectAsState()
+    val filters = listOf("全部", "已拦截", "直连", "优选", "失败")
+    val shown = entries.filter { entry ->
+        (filter == "全部" || entry.action == filter) &&
+            (keyword.isBlank() || entry.host.contains(keyword.trim(), ignoreCase = true))
+    }
+    val topHost = entries.groupingBy { it.host }.eachCount()
+        .maxByOrNull { it.value }
 
     Page("抓包") {
         Text(
             when {
+                sbStatus == EngineStatus.RUNNING ->
+                    "三合一运行中，域名抓包暂停。关掉三合一再抓。"
+                wgStatus == EngineStatus.RUNNING ->
+                    "VPN 运行中，抓包暂停。关掉 VPN 再抓。"
                 running && entries.isEmpty() -> "正在抓，还没有请求。打开任意 app 试试。"
                 running -> "已抓 $queryCount 条，拦截 $blockedCount 条"
                 entries.isEmpty() -> "开始后，这里会列出每个域名请求。"
@@ -327,42 +532,97 @@ fun CaptureScreen() {
             },
             fontSize = 15.sp, color = Muted
         )
+        if (topHost != null && topHost.value > 1) {
+            Spacer(Modifier.height(6.dp))
+            Text("问得最多：${topHost.key}（${topHost.value} 次）", fontSize = 13.sp, color = Muted)
+        }
         Spacer(Modifier.height(16.dp))
-        EngineButton(status) { notice = it }
+        EngineButton(ConnectMode.DIRECT, null, startLabel = "开始抓包") { notice = it }
         if (entries.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            OutlinedTextField(
+                value = keyword,
+                onValueChange = { keyword = it },
+                placeholder = { Text("搜域名") },
+                singleLine = true,
+                shape = RoundedCornerShape(999.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
             Spacer(Modifier.height(12.dp))
-            RowItem("清空列表", "") {
-                TunnelState.clearEntries()
-                TunnelState.resetCounters()
-            }
-            Spacer(Modifier.height(8.dp))
-            Group {
-                entries.take(100).forEachIndexed { index, entry ->
-                    if (index > 0) HorizontalDivider(color = Color(0xFFF0F0F2))
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                filters.forEach { item ->
+                    val selected = filter == item
+                    Surface(
+                        onClick = { filter = item },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (selected) Ink else Color(0xFFEDEDF0)
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(entry.host, fontSize = 15.sp, color = Ink)
-                            Text(
-                                "${entry.timeText} · ${entry.qtype} · ${entry.upstream}",
-                                fontSize = 12.sp, color = Muted
-                            )
-                        }
                         Text(
-                            entry.action,
+                            item,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (entry.action == "已拦截") Color(0xFFFF3B30) else Muted
+                            color = if (selected) Color.White else Ink,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         )
                     }
                 }
             }
-            if (entries.size > 100) {
-                Notice("只显示最近 100 条")
+            Spacer(Modifier.height(12.dp))
+            RowItem("复制记录", "${shown.size} 条") {
+                val text = shown.joinToString("\n") { entry ->
+                    "${entry.timeText} ${entry.host} ${entry.qtype} ${entry.action} " +
+                        "${entry.upstream} ${entry.answers.joinToString(",")}"
+                }
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                    as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("抓包记录", text))
+                notice = "已复制 ${shown.size} 条"
+            }
+            RowItem("清空列表和计数", "") {
+                TunnelState.clearEntries()
+                TunnelState.resetCounters()
+                notice = "已清空"
+            }
+            Spacer(Modifier.height(8.dp))
+            if (shown.isEmpty()) {
+                Notice("没有符合的记录")
+            } else {
+                Group {
+                    shown.take(100).forEachIndexed { index, entry ->
+                        if (index > 0) HorizontalDivider(color = Color(0xFFF0F0F2))
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(entry.host, fontSize = 15.sp, color = Ink)
+                                Text(
+                                    buildString {
+                                        append("${entry.timeText} · ${entry.qtype} · ${entry.upstream}")
+                                        if (entry.latencyMs >= 0) append(" · ${entry.latencyMs}ms")
+                                    },
+                                    fontSize = 12.sp, color = Muted
+                                )
+                                if (entry.answers.isNotEmpty()) {
+                                    Text(
+                                        entry.answers.take(3).joinToString("  "),
+                                        fontSize = 12.sp, color = Muted
+                                    )
+                                }
+                            }
+                            Text(
+                                entry.action,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (entry.action == "已拦截") Color(0xFFFF3B30) else Muted
+                            )
+                        }
+                    }
+                }
+                if (shown.size > 100) {
+                    Notice("只显示最近 100 条")
+                }
             }
         }
         Notice(notice)
@@ -381,6 +641,8 @@ fun RouterScreen() {
     var scanned by remember { mutableStateOf(false) }
     var probing by remember { mutableStateOf(false) }
     var probes by remember { mutableStateOf<List<RouterProbe>>(emptyList()) }
+    var routerPassword by remember { mutableStateOf("") }
+    var applying by remember { mutableStateOf(false) }
 
     fun runScan() {
         if (scanning) return
@@ -433,7 +695,7 @@ fun RouterScreen() {
                         probes = withContext(Dispatchers.IO) { ZteRouter.probe(context) }
                         probing = false
                         notice = if (probes.any { it.reachable }) {
-                            "找到了。改信道先用下面优选，手动改一次。"
+                            "找到了。下面优选完，输管理密码一键切。"
                         } else {
                             "没找到。确认连的是家里 WiFi。"
                         }
@@ -444,12 +706,7 @@ fun RouterScreen() {
                 HorizontalDivider(color = Color(0xFFF0F0F2))
                 RowItem(probe.address, probe.detail)
             }
-            HorizontalDivider(color = Color(0xFFF0F0F2))
-            RowItem("在线设备", "—") { notice = "登录流程还没摸清，先探测" }
-            HorizontalDivider(color = Color(0xFFF0F0F2))
-            RowItem("WiFi 设置", "") { notice = "登录流程还没摸清，先探测" }
-            HorizontalDivider(color = Color(0xFFF0F0F2))
-            RowItem("重启", "") { notice = "登录流程还没摸清，先探测" }
+            // 在线设备/WiFi设置/重启登录流程没摸清前不放假入口
         }
         Spacer(Modifier.height(16.dp))
         Button(
@@ -488,8 +745,86 @@ fun RouterScreen() {
                 }
                 if (current.connected && current.channel > 0) {
                     HorizontalDivider(color = Color(0xFFF0F0F2))
-                    RowItem("你现在在 ${current.band} 信道 ${current.channel}", current.ssid)
+                    val currentAdvice = if (current.band == "5GHz") advice5 else advice24
+                    RowItem(
+                        "你现在在 ${current.band} 信道 ${current.channel}",
+                        if (currentAdvice != null && currentAdvice.bestChannel == current.channel) {
+                            "已经是最空的"
+                        } else current.ssid
+                    )
                 }
+            }
+            Spacer(Modifier.height(16.dp))
+            OutlinedTextField(
+                value = routerPassword,
+                onValueChange = { routerPassword = it },
+                placeholder = { Text("路由器管理密码，只用这一次不保存") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                shape = RoundedCornerShape(999.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = {
+                    if (applying) return@Button
+                    applying = true
+                    notice = "正在登录路由器切信道"
+                    val password = routerPassword
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            ZteRouter.applyChannels(
+                                context,
+                                password,
+                                advice24?.bestChannel,
+                                advice5?.bestChannel
+                            )
+                        }
+                        applying = false
+                        if (result.ok) routerPassword = ""
+                        notice = result.message
+                    }
+                },
+                enabled = !applying && routerPassword.isNotEmpty(),
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Ink, contentColor = Color.White
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+            ) {
+                Text(
+                    if (applying) "切换中" else "一键切到推荐信道",
+                    fontSize = 16.sp, fontWeight = FontWeight.SemiBold
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = {
+                    val gateway = probes.firstOrNull { it.isGateway }?.address
+                        ?: ZteRouter.gatewayCandidates(context).first()
+                    val text = listOfNotNull(
+                        advice5?.let { "5GHz 信道 ${it.bestChannel}" },
+                        advice24?.let { "2.4GHz 信道 ${it.bestChannel}" }
+                    ).joinToString("，")
+                    copyText(context, text)
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("http://$gateway/"))
+                    runCatching { context.startActivity(intent) }
+                        .onSuccess {
+                            notice = "已复制：$text。登录后在 WiFi 设置里改，改完回来重新扫描确认。"
+                        }
+                        .onFailure { notice = "已复制：$text。浏览器打不开，手动进 http://$gateway" }
+                },
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFF0F0F2), contentColor = Ink
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+            ) {
+                Text("不行就复制并打开路由器手动改", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(16.dp))
             Group {

@@ -8,3 +8,4 @@ local.properties
 apks/
 zte/
 private-vpn/
+app/libs/*.aar

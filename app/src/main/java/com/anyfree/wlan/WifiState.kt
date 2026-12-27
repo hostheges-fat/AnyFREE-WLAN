@@ -68,14 +68,14 @@ fun readWifiState(context: Context): WifiState {
     @Suppress("DEPRECATION")
     val info = manager.connectionInfo ?: return WifiState()
     val ssid = info.ssid?.trim('"').orEmpty()
-    val connected = info.networkId != -1 && ssid.isNotEmpty() && ssid != "<unknown ssid>"
+    val connected = info.networkId != -1 // 没定位权限时 ssid 是 unknown，不能误报未连接
     val ipInt = info.ipAddress
     val ip = if (ipInt == 0) "" else listOf(
         ipInt and 0xff, ipInt shr 8 and 0xff, ipInt shr 16 and 0xff, ipInt shr 24 and 0xff
     ).joinToString(".")
     return WifiState(
         connected = connected,
-        ssid = if (connected) ssid else "",
+        ssid = if (connected && ssid != "<unknown ssid>") ssid else "",
         rssi = info.rssi,
         linkSpeedMbps = info.linkSpeed.coerceAtLeast(0),
         frequencyMhz = info.frequency,

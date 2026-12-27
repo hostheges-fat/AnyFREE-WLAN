@@ -137,6 +137,15 @@ object VpnConfigStore {
         return result
     }
 
+    /**
+     * 打开配置原文给内核解析。只取文件名部分，防路径穿越。
+     * 调用方读完即关，原文不许进 UI 和日志。
+     */
+    fun openStream(context: Context, fileName: String): java.io.InputStream? {
+        val file = File(dir(context), File(fileName).name)
+        return if (file.isFile) runCatching { file.inputStream() }.getOrNull() else null
+    }
+
     fun delete(context: Context, fileName: String) {
         File(dir(context), fileName).delete()
         if (selected(context) == fileName) select(context, null)

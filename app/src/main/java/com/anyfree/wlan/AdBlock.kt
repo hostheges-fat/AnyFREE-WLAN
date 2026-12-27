@@ -24,7 +24,10 @@ object AdBlock {
         }.getOrDefault(emptyArray())
 
     private fun blocked(context: Context): Array<String> =
-        blocked ?: synchronized(this) { blocked ?: loadAsset(context, "adblock-domains.txt").also { blocked = it } }
+        blocked ?: synchronized(this) {
+            blocked ?: (0..3).flatMap { loadAsset(context, "adblock-domains-0$it.txt").asList() }
+                .sorted().toTypedArray().also { blocked = it }
+        }
 
     private fun allowed(context: Context): Array<String> =
         allowed ?: synchronized(this) { allowed ?: loadAsset(context, "adblock-allow.txt").also { allowed = it } }

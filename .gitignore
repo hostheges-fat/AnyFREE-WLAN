@@ -1,0 +1,10 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+# 参考资料与私人文件，不进仓库
+apks/
+zte/
+private-vpn/
